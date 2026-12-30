@@ -137,6 +137,10 @@ async fn extract_and_replace_binary(tarball_url: &str) -> Result<(), String> {
                     status
                 );
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                info!("systemctl not found, exiting so the service supervisor restarts the new binary");
+                std::process::exit(0);
+            }
             Err(e) => {
                 info!(
                     "Could not restart service ({}). Manual restart required: \
@@ -164,7 +168,7 @@ pub async fn check_and_apply_now() -> Result<bool, String> {
     let preferred_exts: &[&str] = &[".msi"];
     #[cfg(target_os = "linux")]
     let preferred_exts: &[&str] = &[".tar.gz"];
-    let Some(installer_url) = gh::get_release(&owner, &name, None, preferred_exts)
+    let Some(installer_url) = gh::get_latest_release_asset_url(&owner, &name, preferred_exts)
         .await
         .map_err(|e| {
             error!("update: fetch assets failed: {}", e);

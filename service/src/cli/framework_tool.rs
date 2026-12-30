@@ -16,6 +16,8 @@ const TOOL_ASSET: &str = if cfg!(windows) {
 } else {
     "framework_tool"
 };
+// Snap installs it as `framework-tool`.
+const TOOL_COMMANDS: [&str; 2] = [TOOL_ASSET, "framework-tool"];
 pub fn tool_suspect() -> bool {
     TOOL_SUSPECT.load(Ordering::Relaxed)
 }
@@ -52,7 +54,12 @@ impl FrameworkTool {
     pub async fn power(&self) -> Result<PowerBatteryInfo, String> {
         const TTL: Duration = Duration::from_secs(5);
         global_cache::cache_get_or_update("framework_tool.power", TTL, true, || async {
-            let out = self.run(&["--power", "-vv"]).await?;
+            // WORKAROUND: The cli exits 1 when no battery is connected (Desktop, battery-less laptop) after printing the status correctly.
+            let out = self
+                .run_accepting_failure_if(&["--power", "-vv"], |stdout| {
+                    parse_power(stdout).battery_present == Some(false)
+                })
+                .await?;
             Ok(parse_power(&out))
         })
         .await
@@ -128,20 +135,31 @@ impl FrameworkTool {
     }
 
     async fn run(&self, args: &[&str]) -> Result<String, String> {
+        self.run_accepting_failure_if(args, |_| false).await
+    }
+
+    /// Like `run`, but a non-zero exit still succeeds when `accept_stdout` accepts the output.
+    async fn run_accepting_failure_if(
+        &self,
+        args: &[&str],
+        accept_stdout: impl Fn(&str) -> bool,
+    ) -> Result<String, String> {
         use tokio::time::{timeout, Duration};
         let result = async {
             let child = Command::new(&self.path)
                 .args(args)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
                 .spawn()
                 .map_err(|e| format!("spawn failed: {e}"))?;
             let output = timeout(Duration::from_secs(60), child.wait_with_output())
                 .await
                 .map_err(|_| "framework_tool timed out".to_string())
                 .and_then(|res| res.map_err(|e| format!("wait failed: {e}")))?;
-            if output.status.success() {
-                Ok(String::from_utf8_lossy(&output.stdout).to_string())
+            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            if output.status.success() || accept_stdout(&stdout) {
+                Ok(stdout)
             } else {
                 Err(format!(
                     "exit {}: {}",
@@ -157,9 +175,7 @@ impl FrameworkTool {
 }
 
 fn install_path() -> Option<std::path::PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    Some(dir.join(TOOL_ASSET))
+    Some(crate::utils::fs::tools_dir()?.join(TOOL_ASSET))
 }
 
 const LATEST_INSTALL_FAILED_FLAG: &str = ".framework_tool_latest_install_failed";
@@ -213,10 +229,12 @@ fn candidate_paths() -> Vec<String> {
             paths.push(m.to_string_lossy().to_string());
         }
     }
-    if let Ok(p) = which(TOOL_ASSET) {
-        let s = p.to_string_lossy().to_string();
-        if !paths.contains(&s) {
-            paths.push(s);
+    for name in TOOL_COMMANDS {
+        if let Ok(p) = which(name) {
+            let s = p.to_string_lossy().to_string();
+            if !paths.contains(&s) {
+                paths.push(s);
+            }
         }
     }
     paths
@@ -245,7 +263,6 @@ async fn resolve_existing() -> Result<FrameworkTool, String> {
 }
 
 /// Ensure the install-path copy matches `tag` (reuse if already there, else download).
-/// On failure the on-disk install copy is left unchanged.
 pub async fn install_version(tag: &str) -> Result<(), String> {
     let want = tag.trim_start_matches('v');
 
@@ -261,16 +278,21 @@ pub async fn install_version(tag: &str) -> Result<(), String> {
         }
     }
 
-    attempt_install_via_direct_download(tag)
+    download_and_validate(&format!("download/{tag}"))
         .await
-        .map_err(|e| format!("framework_tool {} download failed: {}", tag, e))?;
+        .map_err(|e| format!("framework_tool {} install failed: {}", tag, e))
+}
+
+/// `release_path` is the part of the asset URL between `releases/` and the file name.
+async fn download_and_validate(release_path: &str) -> Result<(), String> {
+    attempt_install_via_direct_download(release_path).await?;
 
     let installed = install_path().ok_or_else(|| "could not resolve service directory".to_string())?;
     match FrameworkTool::at_path(installed.to_string_lossy().to_string()).await {
         Ok(_) => Ok(()),
         Err(e) => {
             let _ = std::fs::remove_file(&installed);
-            Err(format!("downloaded framework_tool {} is not runnable here: {}", tag, e))
+            Err(format!("downloaded framework_tool is not runnable here: {}", e))
         }
     }
 }
@@ -279,18 +301,7 @@ pub async fn install_version(tag: &str) -> Result<(), String> {
 /// in, otherwise use any available copy (installing the latest release only
 /// when none exists at all).
 pub async fn resolve_or_install(cfg: &FrameworkToolConfig) -> Result<FrameworkTool, String> {
-    if !cfg.latest {
-        if let Ok(cli) = resolve_existing().await {
-            return Ok(cli);
-        }
-        // Nothing runnable anywhere — bootstrap from latest.
-        if let Ok(tag) = latest_tag().await {
-            let _ = install_version(&tag).await;
-        }
-        return resolve_existing().await;
-    }
-
-    if !is_latest_install_failed() {
+    if cfg.latest && !is_latest_install_failed() {
         match latest_tag().await {
             Ok(tag) => {
                 if let Err(e) = install_version(&tag).await {
@@ -304,23 +315,28 @@ pub async fn resolve_or_install(cfg: &FrameworkToolConfig) -> Result<FrameworkTo
             ),
         }
     }
+    let existing = resolve_existing().await;
+    let skip_bootstrap = cfg.latest && is_latest_install_failed();
+    if existing.is_ok() || skip_bootstrap {
+        return existing;
+    }
+    // Avoids the GitHub API, which may be rate limited.
+    if let Err(e) = download_and_validate("latest/download").await {
+        warn!("framework_tool bootstrap from the latest release failed: {}", e);
+    }
     resolve_existing().await
 }
 
-/// Cross-platform direct download of framework_tool at the given release tag
-async fn attempt_install_via_direct_download(tag: &str) -> Result<(), String> {
-    // Always download next to the service binary to avoid hardcoded system paths
-    let base_dir = match std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-    {
+/// Cross-platform direct download of framework_tool
+async fn attempt_install_via_direct_download(release_path: &str) -> Result<(), String> {
+    let base_dir = match crate::utils::fs::tools_dir() {
         Some(p) => p,
-        None => return Err("could not resolve service directory for direct download".into()),
+        None => return Err("could not resolve tools directory for direct download".into()),
     };
-    let url = gh::get_release(TOOL_REPO.0, TOOL_REPO.1, Some(tag), &[TOOL_ASSET])
-        .await
-        .map_err(|e| format!("failed to resolve framework_tool asset: {e}"))?
-        .ok_or_else(|| "framework_tool asset not found in release".to_string())?;
+    let url = format!(
+        "https://github.com/{}/{}/releases/{}/{}",
+        TOOL_REPO.0, TOOL_REPO.1, release_path, TOOL_ASSET
+    );
     info!(
         "Attempting direct download of framework_tool into '{}' from '{}'",
         base_dir.to_string_lossy(),

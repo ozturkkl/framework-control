@@ -8,16 +8,23 @@ async fn fetch_github_json(url: String) -> Result<Value, String> {
         .send()
         .await
         .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    if !status.is_success() {
+        // The response body is left out because rate limit messages contain the user's IP address.
+        let rate_limited = resp.headers().get("x-ratelimit-remaining").is_some_and(|v| v == "0");
+        let reason = if rate_limited { " (rate limit used up)" } else { "" };
+        return Err(format!("GitHub API returned HTTP {status}{reason}"));
+    }
     let text = resp.text().await.map_err(|e| e.to_string())?;
     serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())
 }
 
-async fn fetch_release(owner: &str, name: &str, tag: Option<&str>) -> Result<Value, String> {
-    let api = match tag {
-        Some(t) => format!("https://api.github.com/repos/{}/{}/releases/tags/{}", owner, name, t),
-        None => format!("https://api.github.com/repos/{}/{}/releases/latest", owner, name),
-    };
-    fetch_github_json(api).await
+async fn fetch_latest_release(owner: &str, name: &str) -> Result<Value, String> {
+    fetch_github_json(format!(
+        "https://api.github.com/repos/{}/{}/releases/latest",
+        owner, name
+    ))
+    .await
 }
 
 /// Most recent release tag names (e.g. "v0.6.5"), newest first.
@@ -86,17 +93,16 @@ fn find_asset_url_ending_with(parsed: &Value, preferred_suffixes: &[&str]) -> Op
 }
 
 pub async fn get_latest_release_version_tag(owner: &str, name: &str) -> Result<Option<String>, String> {
-    let parsed = fetch_release(owner, name, None).await?;
+    let parsed = fetch_latest_release(owner, name).await?;
     Ok(extract_latest_version_tag(&parsed))
 }
 
-pub async fn get_release(
+pub async fn get_latest_release_asset_url(
     owner: &str,
     name: &str,
-    tag: Option<&str>,
     preferred_suffixes: &[&str],
 ) -> Result<Option<String>, String> {
-    let parsed = fetch_release(owner, name, tag).await?;
+    let parsed = fetch_latest_release(owner, name).await?;
     if let Some(u) = find_asset_url_ending_with(&parsed, preferred_suffixes) {
         return Ok(Some(u));
     }
