@@ -47,6 +47,8 @@ contents:
     packager: rpm
     file_info:
       mode: 0644
+  - dst: /usr/share/licenses/framework-control
+    type: dir
   - src: LICENSE
     dst: /usr/share/licenses/framework-control/LICENSE
     file_info:

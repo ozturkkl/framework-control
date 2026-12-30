@@ -1,4 +1,4 @@
-## 0.5.6 - 2026-12-22
+## 0.5.6 - 2026-12-30
 
 - **NEW: deb and rpm packages** (#88): Each release ships `framework-control-service-x86_64.deb` and `.rpm`. They install the systemd unit and desktop entry and add a signed apt or dnf repository hosted on GitHub Pages, so updates arrive through `apt upgrade` / `dnf upgrade` (in-app updates are off for these installs). A beta repository is available too. See `LINUX_INSTALL.MD`.
 - **NEW: Void Linux (runit) support** (#85): Install/uninstall scripts, Logs screen, and in-app updates now work on runit.
@@ -7,6 +7,7 @@
 - **Framework Desktop and battery-less devices** (#93): Power controls work again instead of failing with a 502, and settings always use the plugged in profile. Battery UI (Battery panel, power profile switcher, fan profile auto-switch) is hidden.
 - **Power control explanations** (#92): Info tooltips on Energy Preference and CPU Governor explain how the two interact. EPP is no longer labeled AMD-only because it works with `intel_pstate` too.
 - **Fan control lost after sleep/hibernation**: The EC returns to auto fan control on suspend, and the service never resent an unchanged duty. The service resends the current fan duty every 30 seconds, including on the first poll after a sleep of at least 30 seconds.
+- **`framework_tool` download when GitHub rate limits** (#96): A fresh install now gets `framework_tool` even when the GitHub API limit for your network is used up, and the log says when that limit is hit.
 
 ## 0.5.5 - 2026-10-15
 

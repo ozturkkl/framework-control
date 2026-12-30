@@ -26,6 +26,7 @@ baseurl=$base_url/rpm/$channel/
 enabled=1
 gpgcheck=1
 repo_gpgcheck=1
+skip_if_unavailable=1
 gpgkey=$base_url/framework-control.asc
 EOF
         ;;
